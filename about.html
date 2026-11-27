@@ -1,0 +1,422 @@
+# -*- coding: utf-8 -*-
+"""
+화면 이미지 추적 도구 (GUI)
+- 템플릿 이미지 업로드
+- 투명 오버레이 드래그로 검색 영역 지정
+- 실시간 화면 추적 (mss + OpenCV matchTemplate, 별도 워커 스레드)
+- 임계값(%) 초과 시 마우스 이동 / 클릭 / 키 입력 이벤트
+- 전역 단축키: F8 = 시작/정지 토글, F9 = 정지
+"""
+
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import cv2
+import mss
+import numpy as np
+import pyautogui
+from PIL import Image, ImageTk
+from pynput import keyboard as pynput_kb
+
+pyautogui.FAILSAFE = True  # 마우스를 좌상단으로 빠르게 움직이면 pyautogui 중지
+
+APP_TITLE = "Screen Image Tracker"
+THUMB_W, THUMB_H = 220, 160
+
+
+class TrackerApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title(APP_TITLE)
+        root.geometry("880x620")
+        root.minsize(760, 560)
+
+        # ---------- 상태 ----------
+        self.template_bgr = None       # 원본(BGR) 템플릿
+        self.template_gray = None      # 회색조 템플릿
+        self.template_name = ""
+        self.region = None             # (left, top, width, height) or None(전체화면)
+        self.running = False
+        self.stop_event = threading.Event()
+        self.worker = None
+        self.last_fire_time = 0.0
+        self.msg_queue = queue.Queue()
+        self.overlay = None
+
+        self._build_ui()
+        self._start_hotkeys()
+        self._poll_queue()
+
+    # ================================================================== UI
+    def _build_ui(self):
+        pad = dict(padx=8, pady=4)
+
+        # ---- 좌측: 이미지 / 영역 ----
+        left = ttk.LabelFrame(self.root, text="1. 템플릿 이미지 / 검색 영역")
+        left.pack(side="left", fill="both", expand=True, **pad)
+
+        row = ttk.Frame(left)
+        row.pack(fill="x", **pad)
+        ttk.Button(row, text="이미지 업로드", command=self.load_image).pack(side="left")
+        self.lbl_img = ttk.Label(row, text="이미지 미선택", foreground="gray")
+        self.lbl_img.pack(side="left", padx=8)
+
+        self.canvas_img = tk.Canvas(left, width=THUMB_W, height=THUMB_H, bg="#202020",
+                                    highlightthickness=1, highlightbackground="#555")
+        self.canvas_img.pack(pady=6)
+        self._thumb_photo = None  # 이미지 참조 유지(GC 방지)
+
+        row2 = ttk.Frame(left)
+        row2.pack(fill="x", **pad)
+        ttk.Button(row2, text="영역 드래그 지정", command=self.pick_region).pack(side="left")
+        ttk.Button(row2, text="전체화면", command=self.reset_region).pack(side="left", padx=6)
+        self.lbl_region = ttk.Label(row2, text="전체화면")
+        self.lbl_region.pack(side="left", padx=8)
+# ---- 우측: 설정 ----
+        right = ttk.LabelFrame(self.root, text="2. 추적 설정 / 이벤트")
+        right.pack(side="left", fill="both", expand=True, **pad)
+
+        # 임계값
+        frm_thr = ttk.Frame(right)
+        frm_thr.pack(fill="x", **pad)
+        ttk.Label(frm_thr, text="일치도 임계값").pack(side="left")
+        self.var_thr = tk.DoubleVar(value=90.0)
+        self.scale_thr = ttk.Scale(frm_thr, from_=50, to=100, variable=self.var_thr,
+                                   orient="horizontal",
+                                   command=lambda v: self.lbl_thr.config(text=f"{float(v):.0f}%"))
+        self.scale_thr.pack(side="left", fill="x", expand=True, padx=6)
+        self.lbl_thr = ttk.Label(frm_thr, text="90%", width=5)
+        self.lbl_thr.pack(side="left")
+
+        # 다중 배율
+        frm_scale = ttk.Frame(right)
+        frm_scale.pack(fill="x", **pad)
+        self.var_multi = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm_scale, text="여러 배율로 검색 (0.8x ~ 1.2x)",
+                        variable=self.var_multi).pack(side="left")
+
+        # 이벤트 동작
+        frm_act = ttk.LabelFrame(right, text="발견 시 이벤트")
+        frm_act.pack(fill="x", **pad)
+        self.var_move = tk.BooleanVar(value=True)
+        self.var_click = tk.BooleanVar(value=False)
+        self.var_key = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frm_act, text="매칭 위치로 마우스 이동",
+                        variable=self.var_move).pack(anchor="w", padx=8)
+        ttk.Checkbutton(frm_act, text="매칭 위치에서 왼쪽 클릭",
+                        variable=self.var_click).pack(anchor="w", padx=8)
+
+        frm_key = ttk.Frame(frm_act)
+        frm_key.pack(fill="x", padx=8)
+        ttk.Checkbutton(frm_key, text="키 입력:", variable=self.var_key).pack(side="left")
+        self.ent_key = ttk.Entry(frm_key, width=14)
+        self.ent_key.insert(0, "enter")
+        self.ent_key.pack(side="left", padx=4)
+        ttk.Label(frm_key, text="(예: enter, space, esc, a, f1)",
+                  foreground="gray").pack(side="left")
+
+        frm_cd = ttk.Frame(frm_act)
+        frm_cd.pack(fill="x", padx=8, pady=4)
+        ttk.Label(frm_cd, text="재발동 방지 쿨다운(ms)").pack(side="left")
+        self.var_cd = tk.IntVar(value=1000)
+        ttk.Spinbox(frm_cd, from_=0, to=60000, increment=100, width=8,
+                    textvariable=self.var_cd).pack(side="left", padx=6)
+
+        # 추적 간격
+        frm_iv = ttk.Frame(right)
+        frm_iv.pack(fill="x", **pad)
+        ttk.Label(frm_iv, text="추적 주기(ms)").pack(side="left")
+        self.var_interval = tk.IntVar(value=20)
+        ttk.Spinbox(frm_iv, from_=1, to=1000, increment=5, width=8,
+                    textvariable=self.var_interval).pack(side="left", padx=6)
+        ttk.Label(frm_iv, text="(작을수록 빠르게 추적)", foreground="gray").pack(side="left")
+
+        # 제어 버튼 / 상태
+        frm_ctl = ttk.Frame(right)
+        frm_ctl.pack(fill="x", **pad)
+        self.btn_start = ttk.Button(frm_ctl, text="▶ 시작 (F8)", command=self.toggle)
+        self.btn_start.pack(side="left")
+        ttk.Label(frm_ctl, text="  단축키: F8 시작/정지, F9 정지",
+                  foreground="blue").pack(side="left")
+
+        self.lbl_status = ttk.Label(right, text="대기 중", foreground="gray",
+                                    font=("Segoe UI", 10, "bold"))
+        self.lbl_status.pack(anchor="w", **pad)
+
+        # 로그
+        logf = ttk.LabelFrame(self.root, text="로그")
+        logf.pack(fill="both", expand=False, padx=8, pady=(0, 8))
+        self.txt_log = tk.Text(logf, height=8, state="disabled", bg="#111", fg="#8f8",
+                               font=("Consolas", 9))
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(logf, command=self.txt_log.yview)
+        sb.pack(side="right", fill="y")
+        self.txt_log.config(yscrollcommand=sb.set)
+# ============================================================ 이미지
+    def load_image(self):
+        path = filedialog.askopenfilename(
+            title="템플릿 이미지 선택",
+            filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.webp"),
+                       ("모든 파일", "*.*")])
+        if not path:
+            return
+        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            messagebox.showerror("오류", "이미지를 불러올 수 없습니다.")
+            return
+        self.template_bgr = img
+        self.template_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        self.template_name = os.path.basename(path)
+        self.lbl_img.config(text=f"{self.template_name}  ({img.shape[1]}x{img.shape[0]})",
+                            foreground="black")
+
+        # 미리보기
+        h, w = img.shape[:2]
+        ratio = min(THUMB_W / w, THUMB_H / h, 1.0)
+        nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
+        rgb = cv2.cvtColor(cv2.resize(img, (nw, nh)), cv2.COLOR_BGR2RGB)
+        self._thumb_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.canvas_img.delete("all")
+        self.canvas_img.create_image(THUMB_W // 2, THUMB_H // 2, image=self._thumb_photo)
+        self.log(f"템플릿 등록: {self.template_name} ({w}x{h})")
+
+    # ============================================================ 영역
+    def pick_region(self):
+        """화면을 어둡게 덮고 드래그한 사각형을 검색 영역으로 지정한다."""
+        if self.overlay:
+            return
+        ov = tk.Toplevel(self.root)
+        self.overlay = ov
+        ov.attributes("-fullscreen", True)
+        ov.attributes("-alpha", 0.35)
+        ov.attributes("-topmost", True)
+        ov.configure(bg="black")
+        ov.grab_set()
+        cv = tk.Canvas(ov, bg="black", highlightthickness=0, cursor="cross")
+        cv.pack(fill="both", expand=True)
+        cv.create_text(ov.winfo_screenwidth() // 2, 40, fill="yellow",
+                       font=("Segoe UI", 14, "bold"),
+                       text="검색할 영역을 드래그로 지정하세요 (Esc = 취소)")
+        state = {"x0": 0, "y0": 0, "rect": None}
+
+        def press(e):
+            state["x0"], state["y0"] = e.x_root, e.y_root
+            state["rect"] = cv.create_rectangle(e.x_root, e.y_root, e.x_root, e.y_root,
+                                                outline="#00ff00", width=2)
+
+        def drag(e):
+            if state["rect"]:
+                cv.coords(state["rect"], state["x0"], state["y0"], e.x_root, e.y_root)
+
+        def release(e):
+            x0, y0 = state["x0"], state["y0"]
+            x1, y1 = e.x_root, e.y_root
+            l, t = min(x0, x1), min(y0, y1)
+            w, h = abs(x1 - x0), abs(y1 - y0)
+            if w > 4 and h > 4:
+                self.set_region((l, t, w, h))
+            ov.destroy()
+
+        def key(e):
+            if e.keysym == "Escape":
+                ov.destroy()
+
+        cv.bind("<ButtonPress-1>", press)
+        cv.bind("<B1-Motion>", drag)
+        cv.bind("<ButtonRelease-1>", release)
+        ov.bind("<Escape>", key)
+        ov.wait_window()
+        self.overlay = None
+
+    def set_region(self, region):
+        self.region = region
+        l, t, w, h = region
+        self.lbl_region.config(text=f"({l},{t}) {w}x{h}", foreground="black")
+        self.log(f"검색 영역 지정: ({l},{t}) 크기 {w}x{h}")
+
+    def reset_region(self):
+        self.region = None
+        self.lbl_region.config(text="전체화면", foreground="black")
+        self.log("검색 영역: 전체화면")
+# ============================================================ 제어
+    def toggle(self):
+        self.stop() if self.running else self.start()
+
+    def start(self):
+        if self.running:
+            return
+        if self.template_gray is None:
+            messagebox.showwarning("알림", "템플릿 이미지를 먼저 등록하세요.")
+            return
+        th, tw = self.template_gray.shape[:2]
+        if self.region and (self.region[2] < tw or self.region[3] < th):
+            messagebox.showwarning("알림", "검색 영역이 템플릿 이미지보다 작습니다.")
+            return
+        self.stop_event.clear()
+        self.running = True
+        self.last_fire_time = 0.0
+        self.btn_start.config(text="■ 정지 (F8)")
+        self.lbl_status.config(text="추적 중...", foreground="green")
+        self.log("추적 시작")
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
+
+    def stop(self):
+        if not self.running:
+            return
+        self.running = False
+        self.stop_event.set()
+        self.btn_start.config(text="▶ 시작 (F8)")
+        self.lbl_status.config(text="중지됨", foreground="orange")
+        self.log("추적 중지")
+
+    # ============================================================ 워커
+    def _worker(self):
+        thr = self.var_thr.get() / 100.0
+        interval = max(1, self.var_interval.get()) / 1000.0
+        cooldown = self.var_cd.get() / 1000.0
+        tpl = self.template_gray
+        th, tw = tpl.shape[:2]
+
+        # 다중 배율 템플릿 준비
+        templates = [tpl]
+        if self.var_multi.get():
+            templates = []
+            for s in (0.8, 0.9, 1.0, 1.1, 1.2):
+                t = cv2.resize(tpl, None, fx=s, fy=s,
+                               interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+                if t.shape[0] >= 8 and t.shape[1] >= 8:
+                    templates.append(t)
+
+        frames, t_start = 0, time.perf_counter()
+        with mss.mss() as sct:
+            while not self.stop_event.is_set():
+                t0 = time.perf_counter()
+                try:
+                    if self.region:
+                        l, tp, w, h = self.region
+                        mon = {"left": l, "top": tp, "width": w, "height": h}
+                    else:
+                        mon = sct.monitors[1]  # 주 모니터
+                        l, tp = mon["left"], mon["top"]
+
+                    shot = sct.grab(mon)
+                    frame = np.frombuffer(shot.bgra, np.uint8
+                                          ).reshape((shot.height, shot.width, 4))
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+
+                    best_val, best_loc, best_size = -1.0, None, (tw, th)
+                    for t in templates:
+                        if gray.shape[0] < t.shape[0] or gray.shape[1] < t.shape[1]:
+                            continue
+                        res = cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED)
+                        _, mx, _, ml = cv2.minMaxLoc(res)
+                        if mx > best_val:
+                            best_val, best_loc = mx, ml
+                            best_size = (t.shape[1], t.shape[0])
+
+                    pct = best_val * 100.0
+                    frames += 1
+                    if frames % 15 == 0:
+                        fps = frames / max(1e-6, time.perf_counter() - t_start)
+                        self._ui(lambda v=pct, f=fps: self.lbl_status.config(
+                            text=f"추적 중... 최대 일치도 {v:.1f}%  ({f:.0f} FPS)"))
+
+                    if best_loc is not None and best_val >= thr:
+                        now = time.perf_counter()
+                        if now - self.last_fire_time >= cooldown:
+                            self.last_fire_time = now
+                            bw, bh = best_size
+                            cx = int(l + best_loc[0] + bw / 2)
+                            cy = int(tp + best_loc[1] + bh / 2)
+                            self._fire_event(cx, cy, pct)
+                except Exception as e:
+                    self._log(f"추적 오류: {e}")
+
+                # 추적 주기 유지
+                remain = interval - (time.perf_counter() - t0)
+                if remain > 0:
+                    self.stop_event.wait(remain)
+        self._log("워커 종료")
+# ============================================================ 이벤트
+    def _fire_event(self, x, y, pct):
+        actions = []
+        try:
+            if self.var_move.get() or self.var_click.get():
+                pyautogui.moveTo(x, y, duration=0)
+                actions.append(f"마우스 이동({x},{y})")
+            if self.var_click.get():
+                pyautogui.click(x, y)
+                actions.append("클릭")
+            if self.var_key.get():
+                key = self.ent_key.get().strip().lower()
+                if key:
+                    pyautogui.press(key)
+                    actions.append(f"키 '{key}'")
+        except Exception as e:
+            self._log(f"이벤트 실행 실패: {e}")
+            return
+        self._log(f"[매칭 {pct:.1f}%] " + (" → ".join(actions) if actions else "이벤트 없음"))
+
+    # ============================================================ 단축키
+    def _start_hotkeys(self):
+        def on_toggle():
+            self.root.after(0, self.toggle)
+
+        def on_stop():
+            self.root.after(0, self.stop)
+
+        # 전역 단축키 (백그라운드 리스너 스레드)
+        self.hotkeys = pynput_kb.GlobalHotKeys({
+            "<f8>": on_toggle,
+            "<f9>": on_stop,
+        })
+        self.hotkeys.daemon = True
+        self.hotkeys.start()
+
+    # ============================================================ 로그/유틸
+    def _log(self, msg):
+        self.msg_queue.put(("log", msg))
+
+    def _ui(self, fn):
+        self.root.after(0, fn)
+
+    def log(self, msg):
+        self._log(msg)
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, data = self.msg_queue.get_nowait()
+                if kind == "log":
+                    ts = time.strftime("%H:%M:%S")
+                    self.txt_log.config(state="normal")
+                    self.txt_log.insert("end", f"[{ts}] {data}\n")
+                    self.txt_log.see("end")
+                    self.txt_log.config(state="disabled")
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def on_close(self):
+        self.stop_event.set()
+        try:
+            self.hotkeys.stop()
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    app = TrackerApp(root)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
