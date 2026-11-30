@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 화면 이미지 추적 도구 (GUI, CustomTkinter 다크 모던 테마)
-- 템플릿 이미지 업로드
+- 다중 템플릿 이미지 등록 (파일 업로드 / 영역 지정처럼 드래그해 스크린샷 캡처)
+- 갤러리에서 썸네일 클릭 = 미리보기 선택, ✕ 버튼 = 삭제
 - 투명 오버레이 드래그로 검색 영역 지정
 - 실시간 화면 추적 (mss + OpenCV matchTemplate, 별도 워커 스레드)
+  · 등록된 모든 이미지를 각각 독립 매칭·발동(이미지별 개별 쿨다운)
 - 임계값(%) 초과 시 마우스 이동 / 클릭 / 키 입력 이벤트
 - 전역 단축키: F8 = 시작/정지 토글, F9 = 정지
 """
@@ -62,21 +64,19 @@ class TrackerApp:
         self.root = root
         root.title(APP_TITLE)
         root.geometry("960x680")
-        root.minsize(840, 620)
+        root.minsize(840, 990)
         root.configure(fg_color=BG)
 
         # ---------- 상태 ----------
-        self.template_bgr = None       # 원본(BGR) 템플릿
-        self.template_gray = None      # 회색조 템플릿
-        self.template_name = ""
+        self.templates = []            # [{name, bgr, gray, thumb}] 다중 템플릿
+        self.sel_idx = -1              # 미리보기에 선택된 템플릿 인덱스
         self.region = None             # (left, top, width, height) or None(전체화면)
         self.running = False
         self.stop_event = threading.Event()
         self.worker = None
-        self.last_fire_time = 0.0
         self.msg_queue = queue.Queue()
         self.overlay = None
-        self._thumb_img = None         # CTkImage 참조 유지(GC 방지)
+        self._thumb_img = None         # CTkImage 참조 유지(GC 방지, 큰 미리보기)
 
         self._build_ui()
         self._start_hotkeys()
@@ -136,29 +136,42 @@ class TrackerApp:
     def _build_left(self, parent):
         card = self._card(parent, "①  템플릿 이미지 · 검색 영역", 0)
 
-        # 업로드
+        # 업로드 (파일 선택 / 스크린샷 드래그 캡처)
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.grid(row=1, column=0, sticky="ew", padx=18, pady=6)
-        row.grid_columnconfigure(1, weight=1)
-        ctk.CTkButton(row, text="📁   이미지 업로드", width=150, height=36,
+        row.grid_columnconfigure(2, weight=1)
+        ctk.CTkButton(row, text="📁   이미지 업로드", width=140, height=36,
                       corner_radius=9, fg_color=ACCENT, hover_color=ACCENT_H,
                       font=F, command=self.load_image).grid(row=0, column=0)
-        self.lbl_img = ctk.CTkLabel(row, text="이미지 미선택", font=F_MUT,
-                                    text_color=MUT, anchor="w")
-        self.lbl_img.grid(row=0, column=1, sticky="ew", padx=(12, 0))
+        ctk.CTkButton(row, text="📷   스크린샷 드래그 추가", width=176, height=36,
+                      corner_radius=9, fg_color=ACCENT, hover_color=ACCENT_H,
+                      font=F, command=self.add_screenshot).grid(row=0, column=1,
+                                                                padx=(8, 0))
+        self.lbl_img = ctk.CTkLabel(row, text="등록 이미지 0장", font=F_MUT,
+                                    text_color=MUT, anchor="e")
+        self.lbl_img.grid(row=0, column=2, sticky="ew", padx=(12, 0))
 
-        # 미리보기
+        # 미리보기 (선택된 템플릿)
         box = ctk.CTkFrame(card, fg_color=CARD2, corner_radius=12,
                            width=THUMB_W + 32, height=THUMB_H + 32)
-        box.grid(row=2, column=0, pady=8)
+        box.grid(row=2, column=0, pady=(8, 4))
         box.grid_propagate(False)
         self.lbl_preview = ctk.CTkLabel(box, text="미리보기", font=F_MUT,
                                         text_color=MUT)
         self.lbl_preview.place(relx=0.5, rely=0.5, anchor="center")
 
+        # 등록된 이미지 갤러리 (클릭 = 선택, ✕ = 삭제)
+        self.gal = ctk.CTkScrollableFrame(card, fg_color=CARD2, corner_radius=12,
+                                          height=124,
+                                          scrollbar_button_color=HOVER,
+                                          scrollbar_button_hover_color=MUT)
+        self.gal.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 6))
+        self.gal.grid_columnconfigure((0, 1, 2), weight=1)
+        self._refresh_gallery()
+
         # 영역 지정
         row2 = ctk.CTkFrame(card, fg_color="transparent")
-        row2.grid(row=3, column=0, sticky="ew", padx=18, pady=(10, 2))
+        row2.grid(row=4, column=0, sticky="ew", padx=18, pady=(6, 2))
         ctk.CTkButton(row2, text="✛   영역 드래그 지정", width=160, height=34,
                       corner_radius=9, fg_color=CARD2, hover_color=HOVER,
                       font=F, command=self.pick_region).grid(row=0, column=0)
@@ -168,15 +181,17 @@ class TrackerApp:
 
         self.lbl_region = ctk.CTkLabel(card, text="영역 : 전체화면 (전체 모니터)",
                                        font=F_MUT, text_color=MUT, anchor="w")
-        self.lbl_region.grid(row=4, column=0, sticky="ew", padx=20, pady=(6, 16))
+        self.lbl_region.grid(row=5, column=0, sticky="ew", padx=20, pady=(6, 8))
 
         # 팁
         tip = ctk.CTkFrame(card, fg_color=CARD2, corner_radius=10)
-        tip.grid(row=5, column=0, sticky="ew", padx=18, pady=(0, 16))
+        tip.grid(row=6, column=0, sticky="ew", padx=18, pady=(0, 16))
         ctk.CTkLabel(tip, justify="left", font=F_MUT, text_color=MUT, text=(
             "  ※  팁\n"
-            "  · 대상과 동일한 배율·해상도로 캡처한 이미지가 가장 정확합니다\n"
-            "  · 검색 영역을 좁힐수록 추적 속도가 빨라집니다"),
+            "  · 이미지를 여러 장 등록할 수 있으며 각각 독립적으로 매칭·발동합니다\n"
+            "  · 📷 드래그 추가 : 영역 지정처럼 드래그한 영역이 그대로 스크린샷 템플릿이 됩니다\n"
+            "  · 갤러리에서 클릭 = 미리보기 선택, ✕ = 삭제\n"
+            "  · 대상과 동일한 배율·해상도로 캡처한 이미지가 가장 정확합니다"),
         ).pack(anchor="w", padx=8, pady=10)
 # ---- 우측 카드: 설정/이벤트 ----
     def _build_right(self, parent):
@@ -271,39 +286,144 @@ class TrackerApp:
         return max(lo, min(hi, v))
 
     # ============================================================ 이미지
+    GAL_TW, GAL_TH = 104, 66           # 갤러리 썸네일 크기
+
     def load_image(self):
-        path = filedialog.askopenfilename(
-            title="템플릿 이미지 선택",
+        """파일 대화상자로 이미지를 여러 장 선택해 템플릿에 추가한다."""
+        if self.running:
+            messagebox.showwarning("알림", "추적 중에는 이미지를 변경할 수 없습니다.")
+            return
+        paths = filedialog.askopenfilenames(
+            title="템플릿 이미지 선택 (여러 장 가능)",
             filetypes=[("이미지 파일", "*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.webp"),
                        ("모든 파일", "*.*")])
-        if not path:
+        if not paths:
             return
-        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            messagebox.showerror("오류", "이미지를 불러올 수 없습니다.")
-            return
-        self.template_bgr = img
-        self.template_gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        self.template_name = os.path.basename(path)
-        self.lbl_img.configure(
-            text=f"{self.template_name}\n{img.shape[1]} × {img.shape[0]} px",
-            text_color=TXT)
+        ok = fail = 0
+        for path in paths:
+            img = cv2.imdecode(np.fromfile(path, dtype=np.uint8),
+                               cv2.IMREAD_COLOR)
+            if img is None:
+                fail += 1
+                self.log(f"이미지 로드 실패: {os.path.basename(path)}")
+                continue
+            self._add_template(img, os.path.basename(path))
+            ok += 1
+        if ok == 0 and fail:
+            messagebox.showerror("오류", "선택한 이미지를 불러올 수 없습니다.")
 
-        # 미리보기 (CTkImage)
+    def add_screenshot(self):
+        """영역 지정과 동일한 드래그 오버레이로 스크린샷을 찍어 템플릿을 추가한다."""
+        if self.running:
+            messagebox.showwarning("알림", "추적 중에는 이미지를 변경할 수 없습니다.")
+            return
+        rect = self._drag_rect("템플릿으로 쓸 영역을 드래그로 캡처하세요   (Esc = 취소)")
+        if not rect:
+            return
+        l, tp, w, h = rect
+        time.sleep(0.15)               # 오버레이가 완전히 사라진 뒤 캡처
+        try:
+            with mss.mss() as sct:
+                shot = sct.grab({"left": l, "top": tp, "width": w, "height": h})
+                frame = np.frombuffer(shot.bgra, np.uint8
+                                      ).reshape((shot.height, shot.width, 4))
+                img = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        except Exception as e:
+            messagebox.showerror("오류", f"스크린샷 캡처 실패: {e}")
+            return
+        self._add_template(img, f"스크린샷 {len(self.templates) + 1} ({w}×{h})")
+
+    def _add_template(self, img, name):
+        """BGR 이미지를 템플릿 목록에 추가하고 선택 상태/갤러리를 갱신한다."""
+        h, w = img.shape[:2]
+        ratio = min(self.GAL_TW / w, self.GAL_TH / h, 1.0)
+        nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
+        rgb = cv2.cvtColor(cv2.resize(img, (nw, nh)), cv2.COLOR_BGR2RGB)
+        pil = Image.fromarray(rgb)
+        thumb = ctk.CTkImage(light_image=pil, dark_image=pil, size=(nw, nh))
+        self.templates.append({"name": name, "bgr": img,
+                               "gray": cv2.cvtColor(img, cv2.COLOR_BGR2GRAY),
+                               "thumb": thumb})
+        self._select_template(len(self.templates) - 1)
+        self.log(f"템플릿 등록: {name} ({w}x{h}) — 총 {len(self.templates)}장")
+
+    def _remove_template(self, idx):
+        """idx 번째 템플릿을 삭제한다."""
+        if self.running:
+            messagebox.showwarning("알림", "추적 중에는 이미지를 변경할 수 없습니다.")
+            return
+        if not (0 <= idx < len(self.templates)):
+            return
+        t = self.templates.pop(idx)
+        self.log(f"템플릿 삭제: {t['name']} — 남은 {len(self.templates)}장")
+        if self.sel_idx >= len(self.templates):
+            self.sel_idx = len(self.templates) - 1
+        self._select_template(self.sel_idx)
+
+    def _select_template(self, idx):
+        """미리보기에 보여줄 템플릿을 고른다."""
+        self.sel_idx = idx
+        if 0 <= idx < len(self.templates):
+            t = self.templates[idx]
+            self.lbl_img.configure(
+                text=f"등록 {len(self.templates)}장 · {t['name']}",
+                text_color=TXT)
+            self._show_preview(t["bgr"])
+        else:
+            self.lbl_img.configure(text="등록 이미지 0장", text_color=MUT)
+            self.lbl_preview.configure(image=None, text="미리보기")
+        self._refresh_gallery()
+
+    def _show_preview(self, img):
+        """큰 미리보기 영역에 BGR 이미지를 표시한다."""
         h, w = img.shape[:2]
         ratio = min(THUMB_W / w, THUMB_H / h, 1.0)
         nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
         rgb = cv2.cvtColor(cv2.resize(img, (nw, nh)), cv2.COLOR_BGR2RGB)
         pil = Image.fromarray(rgb)
-        self._thumb_img = ctk.CTkImage(light_image=pil, dark_image=pil,
-                                       size=(nw, nh))
-        self.lbl_preview.configure(image=self._thumb_img, text="")
-        self.log(f"템플릿 등록: {self.template_name} ({w}x{h})")
-# ============================================================ 영역
-    def pick_region(self):
-        """화면을 어둡게 덮고 드래그한 사각형을 검색 영역으로 지정한다."""
-        if self.overlay:
+        new_img = ctk.CTkImage(light_image=pil, dark_image=pil,
+                               size=(nw, nh))
+        # 그리기 완료 후 참조 교체 (이전 이미지가 먼저 GC 되는 것 방지)
+        self.lbl_preview.configure(image=new_img, text="")
+        self._thumb_img = new_img
+
+    def _refresh_gallery(self):
+        """등록된 이미지 썸네일 갤러리를 다시 그린다 (클릭=선택, ✕=삭제)."""
+        for wdg in self.gal.winfo_children():
+            wdg.destroy()
+        if not self.templates:
+            ctk.CTkLabel(self.gal, text="이미지를 업로드하거나 드래그로 캡처하세요",
+                         font=F_MUT, text_color=MUT).grid(row=0, column=0,
+                                                          columnspan=3, pady=26)
             return
+        for i, t in enumerate(self.templates):
+            cell = ctk.CTkFrame(self.gal, fg_color=FIELD, corner_radius=8,
+                                width=self.GAL_TW + 12,
+                                height=self.GAL_TH + 38)
+            cell.grid(row=i // 3, column=i % 3, padx=4, pady=4)
+            cell.grid_propagate(False)
+            img_lbl = ctk.CTkLabel(cell, image=t["thumb"], text="",
+                                   border_width=2, corner_radius=6,
+                                   border_color=ACCENT if i == self.sel_idx
+                                   else CARD2)
+            img_lbl.grid(row=0, column=0, pady=(5, 0))
+            name = t["name"] if len(t["name"]) <= 14 \
+                else t["name"][:12] + "…"
+            cap = ctk.CTkLabel(cell, text=name, font=("Segoe UI", 9),
+                               text_color=MUT if i != self.sel_idx else OK)
+            cap.grid(row=1, column=0)
+            img_lbl.bind("<Button-1>", lambda e, k=i: self._select_template(k))
+            cap.bind("<Button-1>", lambda e, k=i: self._select_template(k))
+            ctk.CTkButton(cell, text="✕", width=20, height=20, corner_radius=6,
+                          fg_color=RED, hover_color=RED_H,
+                          font=("Segoe UI", 10, "bold"),
+                          command=lambda k=i: self._remove_template(k)
+                          ).place(x=self.GAL_TW + 10, y=3, anchor="ne")
+# ============================================================ 영역
+    def _drag_rect(self, prompt):
+        """화면을 어둡게 덮고 드래그한 사각형 (l,t,w,h) 을 반환 (Esc = None)."""
+        if self.overlay:
+            return None
         ov = ctk.CTkToplevel(self.root)
         self.overlay = ov
         ov.attributes("-fullscreen", True)
@@ -314,9 +434,8 @@ class TrackerApp:
         cv = tk.Canvas(ov, bg="black", highlightthickness=0, cursor="cross")
         cv.pack(fill="both", expand=True)
         cv.create_text(ov.winfo_screenwidth() // 2, 42, fill="#ffd54a",
-                       font=("Segoe UI", 15, "bold"),
-                       text="검색할 영역을 드래그로 지정하세요   (Esc = 취소)")
-        state = {"x0": 0, "y0": 0, "rect": None}
+                       font=("Segoe UI", 15, "bold"), text=prompt)
+        state = {"x0": 0, "y0": 0, "rect": None, "result": None}
 
         def press(e):
             state["x0"], state["y0"] = e.x_root, e.y_root
@@ -335,7 +454,7 @@ class TrackerApp:
             l, t = min(x0, x1), min(y0, y1)
             w, h = abs(x1 - x0), abs(y1 - y0)
             if w > 4 and h > 4:
-                self.set_region((l, t, w, h))
+                state["result"] = (l, t, w, h)
             ov.destroy()
 
         def key(e):
@@ -348,6 +467,14 @@ class TrackerApp:
         ov.bind("<Escape>", key)
         ov.wait_window()
         self.overlay = None
+        return state["result"]
+
+    def pick_region(self):
+        """드래그로 지정한 사각형을 검색 영역으로 설정한다."""
+        rect = self._drag_rect(
+            "검색할 영역을 드래그로 지정하세요   (Esc = 취소)")
+        if rect:
+            self.set_region(rect)
 
     def set_region(self, region):
         self.region = region
@@ -371,21 +498,24 @@ class TrackerApp:
     def start(self):
         if self.running:
             return
-        if self.template_gray is None:
+        if not self.templates:
             messagebox.showwarning("알림", "템플릿 이미지를 먼저 등록하세요.")
             return
-        th, tw = self.template_gray.shape[:2]
-        if self.region and (self.region[2] < tw or self.region[3] < th):
-            messagebox.showwarning("알림", "검색 영역이 템플릿 이미지보다 작습니다.")
-            return
+        if self.region:
+            for t in self.templates:
+                th, tw = t["gray"].shape[:2]
+                if self.region[2] < tw or self.region[3] < th:
+                    messagebox.showwarning(
+                        "알림",
+                        f"검색 영역이 템플릿 '{t['name']}'보다 작습니다.")
+                    return
         self.stop_event.clear()
         self.running = True
-        self.last_fire_time = 0.0
         self.btn_start.configure(text="■   정  지   (F8)", fg_color=RED,
                                  hover_color=RED_H)
         self._set_pill("추적 중", OK)
         self.lbl_status.configure(text="추적 시작…", text_color=TXT)
-        self.log("추적 시작")
+        self.log(f"추적 시작 — 등록된 템플릿 {len(self.templates)}장")
         self.worker = threading.Thread(target=self._worker, daemon=True)
         self.worker.start()
 
@@ -405,19 +535,22 @@ class TrackerApp:
         thr = self.var_thr.get() / 100.0
         interval = self._num(self.ent_iv, 20, 1, 1000) / 1000.0
         cooldown = self._num(self.ent_cd, 1000, 0, 60000) / 1000.0
-        tpl = self.template_gray
-        th, tw = tpl.shape[:2]
 
-        # 다중 배율 템플릿 준비
-        templates = [tpl]
-        if self.var_multi.get():
-            templates = []
-            for s in (0.8, 0.9, 1.0, 1.1, 1.2):
-                t = cv2.resize(tpl, None, fx=s, fy=s,
-                               interpolation=cv2.INTER_AREA if s < 1
-                               else cv2.INTER_CUBIC)
-                if t.shape[0] >= 8 and t.shape[1] >= 8:
-                    templates.append(t)
+        # 등록된 모든 템플릿 × (다중 배율) 준비: (템플릿 인덱스, 회색조)
+        scales = (0.8, 0.9, 1.0, 1.1, 1.2) if self.var_multi.get() else (1.0,)
+        tpls = list(self.templates)        # 실행 중 목록 변경과 분리
+        entries = []
+        for i, t in enumerate(tpls):
+            for s in scales:
+                g = t["gray"]
+                if s != 1.0:
+                    g = cv2.resize(g, None, fx=s, fy=s,
+                                   interpolation=cv2.INTER_AREA if s < 1
+                                   else cv2.INTER_CUBIC)
+                if g.shape[0] >= 8 and g.shape[1] >= 8:
+                    entries.append((i, g))
+        names = [t["name"] for t in tpls]
+        last_fire = [0.0] * len(tpls)      # 템플릿별 독립 쿨다운
 
         frames, t_start = 0, time.perf_counter()
         with mss.mss() as sct:
@@ -436,35 +569,40 @@ class TrackerApp:
                                           ).reshape((shot.height, shot.width, 4))
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
 
-                    best_val, best_loc, best_size = -1.0, None, (tw, th)
-                    for t in templates:
+                    # 템플릿별로 가장 높은 매칭 위치 기록
+                    best_per = {}          # idx -> (val, loc, (w, h))
+                    best_overall = -1.0
+                    for i, t in entries:
                         if gray.shape[0] < t.shape[0] or gray.shape[1] < t.shape[1]:
                             continue
                         res = cv2.matchTemplate(gray, t, cv2.TM_CCOEFF_NORMED)
                         _, mx, _, ml = cv2.minMaxLoc(res)
-                        if mx > best_val:
-                            best_val, best_loc = mx, ml
-                            best_size = (t.shape[1], t.shape[0])
+                        if mx > best_overall:
+                            best_overall = mx
+                        prev = best_per.get(i)
+                        if prev is None or mx > prev[0]:
+                            best_per[i] = (mx, ml, (t.shape[1], t.shape[0]))
 
-                    pct = best_val * 100.0
                     frames += 1
                     if frames % 15 == 0:
                         fps = frames / max(1e-6, time.perf_counter() - t_start)
-                        hit = best_val >= thr
-                        self._ui(lambda v=pct, f=fps, hi=hit:
+                        hit = any(v[0] >= thr for v in best_per.values())
+                        self._ui(lambda v=best_overall * 100.0, f=fps, hi=hit:
                                  self.lbl_status.configure(
                                      text=f"최대 일치도 {v:.1f}%  ·  {f:.0f} FPS"
                                           + ("   ● 임계값 초과!" if hi else ""),
                                      text_color=OK if hi else TXT))
 
-                    if best_loc is not None and best_val >= thr:
-                        now = time.perf_counter()
-                        if now - self.last_fire_time >= cooldown:
-                            self.last_fire_time = now
-                            bw, bh = best_size
-                            cx = int(l + best_loc[0] + bw / 2)
-                            cy = int(tp + best_loc[1] + bh / 2)
-                            self._fire_event(cx, cy, pct)
+                    now = time.perf_counter()
+                    for i, (val, loc, size) in best_per.items():
+                        if val < thr:
+                            continue
+                        if now - last_fire[i] >= cooldown:
+                            last_fire[i] = now
+                            bw, bh = size
+                            cx = int(l + loc[0] + bw / 2)
+                            cy = int(tp + loc[1] + bh / 2)
+                            self._fire_event(cx, cy, val * 100.0, names[i])
                 except Exception as e:
                     self._log(f"추적 오류: {e}")
 
@@ -474,7 +612,7 @@ class TrackerApp:
                     self.stop_event.wait(remain)
         self._log("워커 종료")
 # ============================================================ 이벤트
-    def _fire_event(self, x, y, pct):
+    def _fire_event(self, x, y, pct, name=""):
         actions = []
         try:
             if self.var_move.get() or self.var_click.get():
@@ -491,7 +629,7 @@ class TrackerApp:
         except Exception as e:
             self._log(f"이벤트 실행 실패: {e}")
             return
-        self._log(f"[매칭 {pct:.1f}%] "
+        self._log(f"[매칭 {pct:.1f}%] {name} → "
                   + (" → ".join(actions) if actions else "이벤트 없음"))
 
     # ============================================================ 단축키
